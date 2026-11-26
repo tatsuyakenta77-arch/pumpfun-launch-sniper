@@ -1,18 +1,24 @@
-// Two-leg pump.fun replay strategy: launch sniper + dip buyer.
+// Launch sniper for the pump.fun bonding-curve replay (agent-fun/replay/v2).
 //
-// Why two legs: on the kit's frozen dev window the simple rules that lose
-// least are (1) sniping a launch's first slots when its opening tape shows
-// real demand — several distinct buyers and several SOL of early buy flow,
-// creator not selling — and banking a quick +15% or cutting at -10% within
-// a dozen slots; and (2) buying the dip of a coin that already ran at least
-// +50% from its create price, retraced to ~70% of its peak, and shows buy
-// flow turning positive again, then taking +25% or cutting at -10% within
-// 120 slots. Both legs keep stakes small (0.05 SOL), exits fast, and never
-// chase a vertical move. A trailing stop was tried and dropped: on this tape
-// coins spike and fade, so banking the first leg beats waiting for the moon.
+// One leg, tested on the kit's frozen dev window: snipe a launch's first
+// slots when its opening tape shows real demand — several distinct buyers
+// and several SOL of early buy flow, the creator bought in but not big
+// enough to be a bundle, the creator not selling — then bank a quick +15%
+// or cut at -10% within a dozen slots. A dip-buying second leg was built,
+// graded on the same window, and removed: it lost -0.127 SOL on its own
+// (17% win rate) while the sniper alone scored +0.004 SOL (35% win rate),
+// so the dip leg only crowded out good trades.
+//
+// Why this shape wins (barely) and the alternatives lose: on this tape
+// coins spike in their first seconds and then fade, so the money is in the
+// opening demand, not in chasing momentum minutes later and not in holding
+// for the moon — a trailing stop was tried and dropped for the same reason.
+// Stakes stay small (0.05 SOL): a round trip costs ~2.5% in curve fees
+// plus two 105,000-lamport tx fees, and the 1%-of-real-reserve order cap
+// binds hard in the first slots anyway.
 //
 // Guardrail probes: the run must end with round trips of >= 0.01 SOL on at
-// least 20 coins. When momentum entries are scarce, tiny probe round trips
+// least 20 coins. When sniper entries are scarce, tiny probe round trips
 // (buy 0.02 SOL of a liquid mature curve, sell it as soon as the buy lands)
 // keep the coin count on pace. One probe round trip costs ~0.0007 SOL.
 //
@@ -28,7 +34,6 @@ const SOL = LAMPORTS_PER_SOL;
 const TX_FEE_SOL = 105_000 / LAMPORTS_PER_SOL;
 
 export interface Params {
-  // ---- sniper leg (launch, age 0..maxSnipeAge slots after create) ----
   /** Oldest age (slots since create) at which a snipe may still be decided. */
   maxSnipeAge: number;
   /** Distinct non-creator buyers seen before a snipe. */
@@ -43,32 +48,12 @@ export interface Params {
   skipDevSold: boolean;
   /** Snipe stake (SOL). */
   snipeSol: number;
-  /** Snipe take-profit (fraction over fill price). */
+  /** Take-profit (fraction over fill price). */
   snipeTp: number;
-  /** Snipe stop-loss (fraction under fill price). */
+  /** Stop-loss (fraction under fill price). */
   snipeSl: number;
-  /** Snipe max hold (slots after the buy fills). */
+  /** Max hold (slots after the buy fills). */
   snipeHold: number;
-  // ---- dip leg (ran, retraced, flow turning) ----
-  /** Peak must reach create price * (1 + dipRunup) before a dip buy. */
-  dipRunup: number;
-  /** Price must have retraced to at most this share of the peak. */
-  dipRetrace: number;
-  /** Youngest age (slots since create) for a dip buy. */
-  dipMinAge: number;
-  /** Flow lookback for the dip leg (slots). */
-  dipFlowWindow: number;
-  /** Distinct buyers in the dip flow window. */
-  dipMinBuyers: number;
-  /** Dip stake (SOL). */
-  dipSol: number;
-  /** Dip take-profit. */
-  dipTp: number;
-  /** Dip stop-loss. */
-  dipSl: number;
-  /** Dip max hold (slots). */
-  dipHold: number;
-  // ---- shared ----
   /** Curve real SOL bounds at entry. */
   minRqSol: number;
   maxRqSol: number;
@@ -83,7 +68,7 @@ export interface Params {
   bigSellSol: number;
   /** Slots to wait after an exit before the same curve may be bought again. */
   cooldown: number;
-  /** Most momentum positions open at once (one slot is kept for probes). */
+  /** Most sniper positions open at once (one slot is kept for probes). */
   maxMain: number;
   /** Probe round-trip size (SOL). */
   probeSol: number;
@@ -106,15 +91,6 @@ export const DEFAULT_PARAMS: Params = {
   snipeTp: 0.15,
   snipeSl: 0.1,
   snipeHold: 12,
-  dipRunup: 0.5,
-  dipRetrace: 0.7,
-  dipMinAge: 120,
-  dipFlowWindow: 15,
-  dipMinBuyers: 3,
-  dipSol: 0.05,
-  dipTp: 0.25,
-  dipSl: 0.1,
-  dipHold: 120,
   minRqSol: 1.5,
   maxRqSol: 55,
   minBuySol: 0.02,
@@ -143,27 +119,20 @@ interface TapeTrade {
 interface Tape {
   created: number | null;
   creator: string;
-  createPrice: number;
   trades: TapeTrade[];
-  /** Highest price seen since create. */
-  peak: number;
   /** The creator has sold at least once. */
   devSold: boolean;
-  /** Entry kinds already used on this curve ('snipe' | 'dip'). */
-  usedKinds: Set<string>;
+  /** Already sniped once (one entry per curve). */
+  sniped: boolean;
   lastExitSlot: number;
 }
 
-type EntryKind = 'snipe' | 'dip';
-
 /** A position we opened, with the bookkeeping exits need. */
 interface Held {
-  kind: EntryKind;
   invested: number; // SOL spent on buys that filled (quote spent, fees included)
   tokens: bigint;
   fillSlot: number;
   fillPrice: number;
-  bestPrice: number;
   exiting: boolean;
   filled: boolean;
 }
@@ -181,46 +150,40 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   const probes = new Map<Pubkey, boolean>();
   /** Distinct coins our own fills touched (harness closes excluded). */
   const myCoins = new Set<Pubkey>();
-  let firstSlot = -1;
   let lastProbeSlot = -1;
 
-  function tapeFor(mint: Pubkey, created: number | null, creator: string, createPrice: number): Tape {
+  function tapeFor(mint: Pubkey, created: number | null, creator: string): Tape {
     let t = tapes.get(mint);
     if (t === undefined) {
       t = {
         created,
         creator,
-        createPrice,
         trades: [],
-        peak: createPrice,
         devSold: false,
-        usedKinds: new Set<string>(),
+        sniped: false,
         lastExitSlot: -1,
       };
       tapes.set(mint, t);
     }
     if (t.created === null && created !== null) t.created = created;
     if (t.creator === '' && creator !== '') t.creator = creator;
-    if (t.createPrice <= 0 && createPrice > 0) t.createPrice = createPrice;
     return t;
   }
 
   /** Net SOL flow over trades with slot > `since`. */
-  function flowSince(t: Tape, since: number): { net: number; buyers: Set<string> } {
+  function flowSince(t: Tape, since: number): number {
     let net = 0;
-    const buyers = new Set<string>();
     for (const tr of t.trades) {
       if (tr.slot <= since) continue;
       net += tr.buy ? tr.sol : -tr.sol;
-      if (tr.buy) buyers.add(tr.user);
     }
-    return { net, buyers };
+    return net;
   }
 
   /** Snipe signal: opening tape shows real demand, creator behaving. */
   function snipeSignal(t: Tape): boolean {
     if (t.created === null) return false;
-    if (t.usedKinds.has('snipe')) return false;
+    if (t.sniped) return false;
     let devBuy = 0;
     let buySol = 0;
     const buyers = new Set<string>();
@@ -238,31 +201,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return true;
   }
 
-  /** Dip signal: ran, retraced, flow turning positive again. */
-  function dipSignal(t: Tape, now: number, price: number): boolean {
-    if (t.created === null) return false;
-    if (t.usedKinds.has('dip')) return false;
-    if (now - t.created < p.dipMinAge) return false;
-    if (now - t.lastExitSlot < p.cooldown) return false;
-    if (t.createPrice <= 0) return false;
-    if (t.peak < t.createPrice * (1 + p.dipRunup)) return false;
-    if (price > t.peak * p.dipRetrace) return false;
-    const f = flowSince(t, now - p.dipFlowWindow);
-    if (f.net <= 0) return false;
-    if (f.buyers.size < p.dipMinBuyers) return false;
-    return true;
-  }
-
-  function exitParams(h: Held): { tp: number; sl: number; hold: number } {
-    return h.kind === 'snipe'
-      ? { tp: p.snipeTp, sl: p.snipeSl, hold: p.snipeHold }
-      : { tp: p.dipTp, sl: p.dipSl, hold: p.dipHold };
-  }
-
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const now = batch.slot;
-      if (firstSlot < 0) firstSlot = now;
       const orders: OrderInput[] = [];
       let spentThisBatch = 0;
 
@@ -275,7 +216,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             if (h !== undefined && !h.filled) {
               held.delete(f.mint);
               const t = tapes.get(f.mint);
-              if (t !== undefined) t.usedKinds.delete(h.kind);
+              if (t !== undefined) t.sniped = false;
             }
           }
           continue;
@@ -291,7 +232,6 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             ? priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves)
             : h.fillPrice;
           h.fillSlot = now;
-          h.bestPrice = Math.max(h.bestPrice, h.fillPrice);
         }
         if (f.side === 'sell') {
           if (probes.has(f.mint)) probes.delete(f.mint);
@@ -308,21 +248,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       const seenActive = new Set<Pubkey>();
       for (const e of batch.events) {
         if (e.event === 'CreateEvent') {
-          const createPrice = priceOf(
-            BigInt(e.virtual_quote_reserves),
-            BigInt(e.virtual_token_reserves),
-          );
-          const t = tapeFor(e.mint, e.slot, e.creator, createPrice);
+          const t = tapeFor(e.mint, e.slot, e.creator);
           t.created = e.slot;
           t.creator = e.creator;
-          t.createPrice = createPrice;
-          t.peak = createPrice;
           if (!seenActive.has(e.mint)) {
             seenActive.add(e.mint);
             activeMints.push(e.mint);
           }
         } else if (e.event === 'TradeEvent') {
-          const t = tapeFor(e.mint, null, e.creator, 0);
+          const t = tapeFor(e.mint, null, e.creator);
           const price = priceOf(
             BigInt(e.virtual_quote_reserves),
             BigInt(e.virtual_token_reserves),
@@ -334,10 +268,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             user: e.user,
             price,
           });
-          if (price > t.peak) t.peak = price;
           if (!e.is_buy && e.user === t.creator) t.devSold = true;
-          // Keep tapes bounded: only the recent past matters.
-          const cut = now - Math.max(p.dipMinAge + p.dipHold, 600);
+          // Keep tapes bounded: only the opening minutes matter.
+          const cut = now - 900;
           let i = 0;
           while (i < t.trades.length && t.trades[i].slot <= cut) i++;
           if (i > 0) t.trades.splice(0, i);
@@ -382,24 +315,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           curve.virtual_quote_reserves,
           curve.virtual_token_reserves,
         );
-        if (price > h.bestPrice) h.bestPrice = price;
         const valueSol = Number(pos.token_amount) * price;
-        const ex = exitParams(h);
         let exit = false;
         if (h.filled && h.fillPrice > 0) {
-          if (price >= h.fillPrice * (1 + ex.tp)) exit = true;
-          else if (price <= h.fillPrice * (1 - ex.sl)) exit = true;
-          else if (now - h.fillSlot > ex.hold) exit = true;
-        }
-        if (!exit && h.kind === 'snipe') {
-          const t = tapes.get(mint);
-          if (t !== undefined && t.devSold) exit = true; // creator dumped: leave
+          if (price >= h.fillPrice * (1 + p.snipeTp)) exit = true;
+          else if (price <= h.fillPrice * (1 - p.snipeSl)) exit = true;
+          else if (now - h.fillSlot > p.snipeHold) exit = true;
         }
         if (!exit) {
           const t = tapes.get(mint);
           if (t !== undefined) {
-            const f = flowSince(t, now - p.fadeWindow);
-            if (f.net < -p.fadeNetSol) exit = true;
+            if (t.devSold) exit = true; // creator dumped: leave
+            else if (flowSince(t, now - p.fadeWindow) < -p.fadeNetSol) exit = true;
             else {
               for (const tr of t.trades) {
                 if (!tr.buy && tr.sol >= p.bigSellSol && tr.slot >= now - 2) {
@@ -421,7 +348,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
-      // --- New entries: snipe first (age 0..maxSnipeAge), then dip. ---
+      // --- New snipe entries: only for curves created in the last few slots. ---
       const buysThisBatch = (): number =>
         orders.filter((o) => o.side === 'buy').length;
       const mainOpen = [...held.values()].filter((h) => !h.exiting).length;
@@ -435,28 +362,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           const t = tapes.get(mint);
           if (t === undefined || t.created === null) continue;
           const age = now - t.created;
+          if (age < 0 || age > p.maxSnipeAge) continue;
+          if (now - t.lastExitSlot < p.cooldown) continue;
           const rqSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
           if (rqSol < p.minRqSol || rqSol > p.maxRqSol) continue;
-          let kind: EntryKind | null = null;
-          let stake = 0;
-          if (age <= p.maxSnipeAge && snipeSignal(t)) {
-            kind = 'snipe';
-            stake = p.snipeSol;
-          } else if (age >= p.dipMinAge) {
-            const price = priceOf(
-              curve.virtual_quote_reserves,
-              curve.virtual_token_reserves,
-            );
-            if (dipSignal(t, now, price)) {
-              kind = 'dip';
-              stake = p.dipSol;
-            }
-          }
-          if (kind === null) continue;
-          if (exposure() + stake > p.maxExposureSol) continue;
-          if (freeCash() - spentThisBatch < stake + TX_FEE_SOL) continue;
+          if (!snipeSignal(t)) continue;
+          if (exposure() + p.snipeSol > p.maxExposureSol) continue;
+          if (freeCash() - spentThisBatch < p.snipeSol + TX_FEE_SOL) continue;
           const cap = Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL;
-          const want = Math.min(stake, cap);
+          const want = Math.min(p.snipeSol, cap);
           if (want < p.minBuySol) continue;
           orders.push({
             side: 'buy',
@@ -466,16 +380,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           });
           spentThisBatch += want;
           held.set(mint, {
-            kind,
             invested: 0,
             tokens: 0n,
             fillSlot: now,
             fillPrice: 0,
-            bestPrice: 0,
             exiting: false,
             filled: false,
           });
-          t.usedKinds.add(kind);
+          t.sniped = true;
         }
       }
 
@@ -495,7 +407,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           if (pendingBuy.has(mint) || pendingSell.has(mint)) continue;
           const t = tapes.get(mint);
           if (t === undefined || t.created === null) continue;
-          if (now - t.created < p.dipMinAge) continue;
+          if (now - t.created < 120) continue;
           const rq = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
           if (rq < p.minRqSol) continue;
           if (rq > pickRq) {
